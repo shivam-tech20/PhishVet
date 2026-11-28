@@ -321,6 +321,397 @@
 
   let activeMode = 'url';
 
+  /* ========================================================================
+     2a. Local CSV Dataset Loader & Normalized Lookup Cache
+     ======================================================================== */
+  const urlDataset = {
+    exact: new Map(),     // normalized host + path -> 'phishing' | 'safe'
+    rootHosts: new Map(), // bare domain entries -> 'phishing' | 'safe'
+    loaded: false,
+    count: 0
+  };
+
+  const emailDataset = {
+    exact: new Map(),         // exact short normalized text -> 'phishing' | 'safe'
+    prefixes: new Map(),      // 120-char normalized prefix -> 'phishing' | 'safe'
+    senders: new Map(),       // normalized sender email -> 'phishing' | 'safe'
+    senderDomains: new Map(), // normalized sender domain -> 'phishing' | 'safe'
+    loaded: false,
+    count: 0
+  };
+
+  let datasetsReady = false;
+
+  function normalizeWhitespaceLower(value) {
+    return String(value || '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function normalizeUrlParts(raw) {
+    const cleaned = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^["'<(\s]+|["'>)\s]+$/g, '');
+    if (!cleaned) return { key: '', keyNoWww: '', host: '', hostNoWww: '', isRoot: true };
+
+    const withProto = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+    let host = '';
+    let pathAndQuery = '';
+
+    try {
+      const parsed = new URL(withProto);
+      host = parsed.hostname.toLowerCase();
+      const rawPath = `${parsed.pathname || ''}${parsed.search || ''}${parsed.hash || ''}`;
+      pathAndQuery = rawPath.replace(/\/+$/, '');
+    } catch {
+      const stripped = cleaned.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const slashIdx = stripped.indexOf('/');
+      host = slashIdx === -1 ? stripped : stripped.slice(0, slashIdx);
+      pathAndQuery = slashIdx === -1 ? '' : stripped.slice(slashIdx);
+    }
+
+    const hostNoWww = host.replace(/^www\./, '');
+    const key = `${host}${pathAndQuery}`;
+    const keyNoWww = `${hostNoWww}${pathAndQuery}`;
+    const isRoot = !pathAndQuery || pathAndQuery === '/';
+    return { key, keyNoWww, host, hostNoWww, isRoot };
+  }
+
+  function interpretUrlLabel(rawLabel, isPhiUsiilSchema) {
+    const val = String(rawLabel || '').trim().toLowerCase();
+    if (!val) return null;
+    if (/(phish|malicious|scam|spam|bad|fraud|unsafe|danger)/i.test(val)) return 'phishing';
+    if (/(safe|benign|legit|good|clean|ham)/i.test(val)) return 'safe';
+    if (val === '0') return isPhiUsiilSchema ? 'phishing' : 'safe';
+    if (val === '1') return isPhiUsiilSchema ? 'safe' : 'phishing';
+    return null;
+  }
+
+  function interpretEmailLabel(rawLabel) {
+    const val = String(rawLabel || '').trim().toLowerCase();
+    if (!val) return null;
+    if (/(phish|spam|scam|malicious|bad|fraud|unsafe|danger)/i.test(val)) return 'phishing';
+    if (/(safe|ham|benign|legit|good|clean)/i.test(val)) return 'safe';
+    if (val === '1' || val === '2') return 'phishing';
+    if (val === '0') return 'safe';
+    return null;
+  }
+
+  function yieldToUi() {
+    return new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+
+  /**
+   * Streams and parses an RFC-4180 CSV file without freezing the UI.
+   * Handles quoted fields, escaped quotes (""), commas inside quotes, and BOM.
+   */
+  async function streamParseCsv(candidates, onHeader, onRow) {
+    let response = null;
+    for (const path of candidates) {
+      try {
+        const res = await fetch(path, { cache: 'default' });
+        if (res.ok) {
+          response = res;
+          break;
+        }
+      } catch {
+        // Try next candidate path silently
+      }
+    }
+
+    if (!response) return false;
+
+    let row = [];
+    let field = '';
+    let inQuotes = false;
+    let justClosedQuote = false;
+    let headerParsed = false;
+    let rowCount = 0;
+    let lastYield = performance.now();
+
+    const finishRow = () => {
+      if (row.length === 1 && row[0] === '' && !headerParsed) {
+        row = [];
+        return;
+      }
+      if (row.length === 0) return;
+      if (!headerParsed) {
+        if (row[0] && row[0].charCodeAt(0) === 0xfeff) {
+          row[0] = row[0].slice(1);
+        }
+        headerParsed = true;
+        onHeader(row.map((h) => h.trim().toLowerCase()));
+      } else if (row.some((cell) => cell.length > 0)) {
+        onRow(row);
+        rowCount++;
+      }
+      row = [];
+    };
+
+    const processChunkText = (chunkText) => {
+      for (let i = 0; i < chunkText.length; i++) {
+        const ch = chunkText[i];
+
+        if (inQuotes) {
+          if (ch === '"') {
+            inQuotes = false;
+            justClosedQuote = true;
+          } else {
+            field += ch;
+          }
+          continue;
+        }
+
+        if (justClosedQuote) {
+          justClosedQuote = false;
+          if (ch === '"') {
+            field += '"';
+            inQuotes = true;
+            continue;
+          }
+        }
+
+        if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(field);
+          field = '';
+        } else if (ch === '\r') {
+          // Ignore CR; handle LF
+        } else if (ch === '\n') {
+          row.push(field);
+          field = '';
+          finishRow();
+        } else {
+          field += ch;
+        }
+      }
+    };
+
+    try {
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          processChunkText(decoder.decode(value, { stream: true }));
+          if (performance.now() - lastYield > 14) {
+            await yieldToUi();
+            lastYield = performance.now();
+          }
+        }
+        const tail = decoder.decode();
+        if (tail) processChunkText(tail);
+      } else {
+        const fullText = await response.text();
+        const sliceSize = 262144;
+        for (let offset = 0; offset < fullText.length; offset += sliceSize) {
+          processChunkText(fullText.slice(offset, offset + sliceSize));
+          if (performance.now() - lastYield > 14) {
+            await yieldToUi();
+            lastYield = performance.now();
+          }
+        }
+      }
+
+      if (field.length > 0 || row.length > 0) {
+        row.push(field);
+        field = '';
+        finishRow();
+      }
+      return rowCount > 0 || headerParsed;
+    } catch {
+      return false;
+    }
+  }
+
+  async function loadUrlDataset() {
+    let urlIdx = -1;
+    let domainIdx = -1;
+    let labelIdx = -1;
+    let isPhiUsiilSchema = false;
+
+    const ok = await streamParseCsv(
+      ['./data/url.csv', './data/urls.csv'],
+      (headers) => {
+        urlIdx = headers.findIndex((h) => h === 'url' || h === 'urls' || h === 'link');
+        domainIdx = headers.findIndex((h) => h === 'domain' || h === 'host');
+        labelIdx = headers.findIndex((h) => h === 'label' || h === 'status' || h === 'type' || h === 'class' || h === 'result');
+        if (urlIdx === -1) urlIdx = 0;
+        if (labelIdx === -1) labelIdx = headers.length - 1;
+        isPhiUsiilSchema =
+          headers.includes('domain') ||
+          headers.includes('filename') ||
+          headers.includes('urlsimilarityindex');
+      },
+      (cols) => {
+        const rawUrl = cols[urlIdx] || '';
+        const rawDomain = domainIdx >= 0 ? cols[domainIdx] || '' : '';
+        const verdict = interpretUrlLabel(cols[labelIdx], isPhiUsiilSchema);
+        if (!verdict || (!rawUrl && !rawDomain)) return;
+
+        const parts = normalizeUrlParts(rawUrl || rawDomain);
+        if (parts.key) {
+          if (verdict === 'phishing' || !urlDataset.exact.has(parts.key)) {
+            urlDataset.exact.set(parts.key, verdict);
+          }
+          if (parts.keyNoWww && parts.keyNoWww !== parts.key) {
+            if (verdict === 'phishing' || !urlDataset.exact.has(parts.keyNoWww)) {
+              urlDataset.exact.set(parts.keyNoWww, verdict);
+            }
+          }
+        }
+
+        if (parts.isRoot && parts.host) {
+          if (verdict === 'phishing' || !urlDataset.rootHosts.has(parts.host)) {
+            urlDataset.rootHosts.set(parts.host, verdict);
+          }
+          if (parts.hostNoWww && parts.hostNoWww !== parts.host) {
+            if (verdict === 'phishing' || !urlDataset.rootHosts.has(parts.hostNoWww)) {
+              urlDataset.rootHosts.set(parts.hostNoWww, verdict);
+            }
+          }
+        }
+
+        urlDataset.count++;
+      }
+    );
+
+    urlDataset.loaded = ok;
+  }
+
+  async function loadEmailDataset() {
+    let emailIdx = -1;
+    let textIdx = -1;
+    let labelIdx = -1;
+
+    const ok = await streamParseCsv(
+      ['./data/email.csv', './data/emails.csv'],
+      (headers) => {
+        emailIdx = headers.findIndex((h) => h === 'email' || h === 'sender' || h === 'from' || h === 'address');
+        textIdx = headers.findIndex((h) => h === 'text' || h === 'body' || h === 'content' || h === 'message');
+        labelIdx = headers.findIndex((h) => h === 'label' || h === 'status' || h === 'type' || h === 'class' || h === 'result');
+        if (textIdx === -1 && headers.length >= 2) textIdx = labelIdx === 0 ? 1 : 0;
+        if (labelIdx === -1) labelIdx = 0;
+      },
+      (cols) => {
+        const verdict = interpretEmailLabel(cols[labelIdx]);
+        if (!verdict) return;
+
+        const rawSender = emailIdx >= 0 ? normalizeWhitespaceLower(cols[emailIdx]) : '';
+        if (rawSender) {
+          if (verdict === 'phishing' || !emailDataset.senders.has(rawSender)) {
+            emailDataset.senders.set(rawSender, verdict);
+          }
+          const atPos = rawSender.lastIndexOf('@');
+          if (atPos > -1) {
+            const domain = rawSender.slice(atPos + 1).replace(/^www\./, '');
+            if (domain && (verdict === 'phishing' || !emailDataset.senderDomains.has(domain))) {
+              emailDataset.senderDomains.set(domain, verdict);
+            }
+          }
+        }
+
+        const rawText = textIdx >= 0 ? normalizeWhitespaceLower(cols[textIdx]) : '';
+        if (rawText) {
+          if (rawText.length < 24) {
+            if (verdict === 'phishing' || !emailDataset.exact.has(rawText)) {
+              emailDataset.exact.set(rawText, verdict);
+            }
+          } else {
+            const prefix = rawText.slice(0, 120);
+            if (verdict === 'phishing' || !emailDataset.prefixes.has(prefix)) {
+              emailDataset.prefixes.set(prefix, verdict);
+            }
+          }
+        }
+
+        if (rawSender || rawText) {
+          emailDataset.count++;
+        }
+      }
+    );
+
+    emailDataset.loaded = ok;
+  }
+
+  const datasetsPromise = Promise.allSettled([loadUrlDataset(), loadEmailDataset()]).then(() => {
+    datasetsReady = true;
+  });
+
+  function lookupUrlInDataset(rawValue) {
+    if (!urlDataset.loaded) return null;
+    const parts = normalizeUrlParts(rawValue);
+    if (!parts.key && !parts.host) return null;
+
+    const exactHit =
+      urlDataset.exact.get(parts.key) ||
+      (parts.keyNoWww ? urlDataset.exact.get(parts.keyNoWww) : undefined);
+    if (exactHit) {
+      return { verdict: exactHit, matchType: 'exact', score: exactHit === 'phishing' ? 98 : 0 };
+    }
+
+    const hostHit =
+      urlDataset.rootHosts.get(parts.host) ||
+      (parts.hostNoWww ? urlDataset.rootHosts.get(parts.hostNoWww) : undefined);
+    if (hostHit) {
+      return { verdict: hostHit, matchType: 'domain', score: hostHit === 'phishing' ? 96 : 0 };
+    }
+
+    return null;
+  }
+
+  function lookupEmailInDataset(rawEmail) {
+    const norm = normalizeWhitespaceLower(rawEmail);
+    if (!norm) return null;
+
+    if (emailDataset.loaded) {
+      // 1. Sender address or domain match (when CSV has email/sender column)
+      const senderEmails = norm.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) || [];
+      for (const addr of senderEmails) {
+        const senderVerdict = emailDataset.senders.get(addr);
+        if (senderVerdict) {
+          return { verdict: senderVerdict, matchType: 'sender', score: senderVerdict === 'phishing' ? 98 : 0 };
+        }
+        const dom = addr.slice(addr.indexOf('@') + 1).replace(/^www\./, '');
+        const domVerdict = emailDataset.senderDomains.get(dom);
+        if (domVerdict) {
+          return { verdict: domVerdict, matchType: 'domain', score: domVerdict === 'phishing' ? 96 : 0 };
+        }
+      }
+
+      // 2. Exact short entry or 120-char normalized prefix match
+      const exactHit = emailDataset.exact.get(norm);
+      if (exactHit) {
+        return { verdict: exactHit, matchType: 'text', score: exactHit === 'phishing' ? 97 : 0 };
+      }
+      if (norm.length >= 24) {
+        const prefixHit = emailDataset.prefixes.get(norm.slice(0, 120));
+        if (prefixHit) {
+          return { verdict: prefixHit, matchType: 'text', score: prefixHit === 'phishing' ? 97 : 0 };
+        }
+      }
+    }
+
+    // 3. Cross-check sender domain against URL root-host dataset if available
+    if (urlDataset.loaded) {
+      const senderEmails = norm.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) || [];
+      for (const addr of senderEmails) {
+        const dom = addr.slice(addr.indexOf('@') + 1);
+        const domNoWww = dom.replace(/^www\./, '');
+        const hostHit = urlDataset.rootHosts.get(dom) || urlDataset.rootHosts.get(domNoWww);
+        if (hostHit === 'phishing') {
+          return { verdict: 'phishing', matchType: 'sender-domain-url', score: 96 };
+        }
+      }
+    }
+
+    return null;
+  }
+
   const MODAL_CONTENT = {
     about: {
       title: 'About PhishVet',
@@ -521,6 +912,30 @@
     const usesPlainHttp = /^http:\/\//i.test(trimmed);
     const manySubdomains = hostname.split('.').length >= 5;
 
+    const datasetHit = lookupUrlInDataset(trimmed);
+    if (datasetHit && datasetHit.verdict === 'phishing') {
+      const riskScore = datasetHit.score;
+      return {
+        status: 'danger',
+        datasetMatch: 'phishing',
+        title: 'Phishing Threat Detected',
+        subtitle: 'URL matched a confirmed phishing entry in the PhishVet dataset.',
+        target: fullUrl,
+        timestamp: formatScanTime(new Date(), riskScore),
+        checks: [
+          { label: 'Matched Known Phishing Dataset', tone: 'bad' },
+          { label: 'Potential Credential Lure', tone: 'bad' },
+          { label: 'Do Not Enter Credentials', tone: 'warn' }
+        ],
+        breakdown: [
+          { key: 'Domain & TLD', val: hostname || 'Flagged domain' },
+          { key: 'Protocol', val: usesPlainHttp ? 'Unencrypted HTTP' : 'HTTPS present' },
+          { key: 'Dataset Match', val: 'Confirmed Phishing' },
+          { key: 'Risk Score', val: `${riskScore} / 100 (High)` }
+        ]
+      };
+    }
+
     let risk = 0;
     if (phishingKeywords.test(trimmed)) risk += 35;
     if (suspiciousTlds.test(hostname)) risk += 30;
@@ -573,21 +988,27 @@
       };
     }
 
+    const isSafeDatasetHit = datasetHit && datasetHit.verdict === 'safe';
     return {
       status: 'safe',
+      datasetMatch: isSafeDatasetHit ? 'safe' : undefined,
       title: 'Safe Website',
-      subtitle: 'This URL seems to be safe.',
+      subtitle: isSafeDatasetHit
+        ? 'Verified benign in the PhishVet URL dataset.'
+        : 'This URL seems to be safe.',
       target: fullUrl,
       timestamp,
       checks: [
         { label: 'No Malicious Content', tone: 'safe' },
         { label: 'No Suspicious Behavior', tone: 'safe' },
-        { label: 'Looks Legitimate', tone: 'safe' }
+        { label: isSafeDatasetHit ? 'Verified Safe Dataset Entry' : 'Looks Legitimate', tone: 'safe' }
       ],
       breakdown: [
         { key: 'Domain & TLD', val: 'Standard reputable TLD' },
         { key: 'Protocol', val: 'HTTPS encrypted' },
-        { key: 'Phishing Signals', val: '0 heuristics triggered' },
+        isSafeDatasetHit
+          ? { key: 'Dataset Match', val: 'Verified Benign (Safe)' }
+          : { key: 'Phishing Signals', val: '0 heuristics triggered' },
         { key: 'Risk Score', val: '0 / 100 (Safe)' }
       ]
     };
@@ -599,7 +1020,8 @@
 
     const urgencyPattern = /(urgent|immediately|suspended|locked|expire|24 hours|act now|final notice|unauthorized)/i;
     const credentialOrPayPattern = /(verify|confirm your identity|bank|otp|pin|password|gift card|wire transfer|claim|airdrop|eth|reward|refund)/i;
-    const embeddedLinkMatch = text.match(/https?:\/\/[^\s]+/i);
+    const embeddedLinks = text.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi) || [];
+    const embeddedLinkMatch = embeddedLinks[0] || null;
     const shortenerPattern = /(bit\.ly|tinyurl\.com|t\.co|rb\.gy|is\.gd)/i;
 
     let risk = 0;
@@ -607,8 +1029,14 @@
     if (credentialOrPayPattern.test(text)) risk += 35;
     if (shortenerPattern.test(text)) risk += 25;
 
-    if (embeddedLinkMatch) {
-      const linkAnalysis = analyzeUrlInput(embeddedLinkMatch[0]);
+    let embeddedDatasetHit = false;
+    for (const url of embeddedLinks) {
+      const linkAnalysis = analyzeUrlInput(url);
+      if (linkAnalysis.datasetMatch === 'phishing') {
+        embeddedDatasetHit = true;
+        risk = Math.max(risk, 96);
+        break;
+      }
       if (linkAnalysis.status === 'danger') risk += 40;
       else if (linkAnalysis.status === 'warning') risk += 20;
     }
@@ -620,18 +1048,22 @@
       return {
         status: 'danger',
         title: 'Scam Message Detected',
-        subtitle: 'Urgency cues and phishing triggers found in message.',
+        subtitle: embeddedDatasetHit
+          ? 'Embedded link matched a known phishing URL in the dataset.'
+          : 'Urgency cues and phishing triggers found in message.',
         target: `"${snippet}"`,
         timestamp,
         checks: [
-          { label: 'Urgency / Coercion Language', tone: 'bad' },
+          { label: embeddedDatasetHit ? 'Matched Known Phishing Dataset' : 'Urgency / Coercion Language', tone: 'bad' },
           { label: 'Credential or Crypto Lure', tone: 'bad' },
           { label: 'Avoid Replying or Clicking Links', tone: 'warn' }
         ],
         breakdown: [
           { key: 'Language Tone', val: 'Urgency / reward bait' },
           { key: 'Embedded Link', val: embeddedLinkMatch ? 'Suspicious URL found' : 'None' },
-          { key: 'Lure Category', val: 'Credential / Financial' },
+          embeddedDatasetHit
+            ? { key: 'Dataset Match', val: 'Confirmed Phishing URL' }
+            : { key: 'Lure Category', val: 'Credential / Financial' },
           { key: 'Risk Score', val: `${riskScore} / 100 (High)` }
         ]
       };
@@ -686,7 +1118,31 @@
     const spoofedBrandPattern = /(paypa1|micros0ft|app1e|amaz0n|g00gle|support-verify|security-alert|billing-update)/i;
     const suspiciousDomainPattern = /@[a-z0-9.-]+\.(tk|ml|ga|cf|gq|top|xyz|click|ru|zip)\b/i;
     const lurePattern = /(reset your password|verify your account|invoice attached|account suspended|wire transfer|urgent action)/i;
-    const embeddedLinkMatch = text.match(/https?:\/\/[^\s]+/i);
+    const embeddedLinks = text.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/gi) || [];
+    const embeddedLinkMatch = embeddedLinks[0] || null;
+
+    const emailHit = lookupEmailInDataset(text);
+    if (emailHit && emailHit.verdict === 'phishing') {
+      const riskScore = emailHit.score;
+      return {
+        status: 'danger',
+        title: 'Phishing Email Detected',
+        subtitle: 'Matched a known phishing or spam entry in the PhishVet email dataset.',
+        target: snippet,
+        timestamp: formatScanTime(new Date(), riskScore),
+        checks: [
+          { label: 'Matched Known Phishing Email Dataset', tone: 'bad' },
+          { label: 'Credential Harvesting Pattern', tone: 'bad' },
+          { label: 'Do Not Reply or Open Links', tone: 'warn' }
+        ],
+        breakdown: [
+          { key: 'Sender Auth', val: authFailPattern.test(text) ? 'SPF/DKIM fail' : 'Dataset flagged' },
+          { key: 'Embedded Link', val: embeddedLinkMatch ? 'Flagged' : 'None' },
+          { key: 'Dataset Match', val: 'Confirmed Phishing Email' },
+          { key: 'Risk Score', val: `${riskScore} / 100 (High)` }
+        ]
+      };
+    }
 
     let risk = 0;
     if (authFailPattern.test(text)) risk += 40;
@@ -694,8 +1150,14 @@
     if (suspiciousDomainPattern.test(text)) risk += 30;
     if (lurePattern.test(text)) risk += 25;
 
-    if (embeddedLinkMatch) {
-      const linkResult = analyzeUrlInput(embeddedLinkMatch[0]);
+    let embeddedUrlDatasetHit = false;
+    for (const url of embeddedLinks) {
+      const linkResult = analyzeUrlInput(url);
+      if (linkResult.datasetMatch === 'phishing') {
+        embeddedUrlDatasetHit = true;
+        risk = Math.max(risk, 96);
+        break;
+      }
       if (linkResult.status === 'danger') risk += 35;
       else if (linkResult.status === 'warning') risk += 15;
     }
@@ -707,18 +1169,22 @@
       return {
         status: 'danger',
         title: 'Phishing Email Detected',
-        subtitle: 'Spoofed sender indicators or credential lures detected.',
+        subtitle: embeddedUrlDatasetHit
+          ? 'Embedded link matched a confirmed phishing URL in the dataset.'
+          : 'Spoofed sender indicators or credential lures detected.',
         target: snippet,
         timestamp,
         checks: [
-          { label: 'Spoofed Sender / Auth Failure', tone: 'bad' },
+          { label: embeddedUrlDatasetHit ? 'Matched Known Phishing Dataset' : 'Spoofed Sender / Auth Failure', tone: 'bad' },
           { label: 'Credential Harvesting Pattern', tone: 'bad' },
           { label: 'Do Not Reply or Open Links', tone: 'warn' }
         ],
         breakdown: [
           { key: 'Sender Auth', val: authFailPattern.test(text) ? 'SPF/DKIM fail' : 'Lookalike domain' },
           { key: 'Embedded Link', val: embeddedLinkMatch ? 'Flagged' : 'None' },
-          { key: 'Lure Category', val: 'Account takeover' },
+          embeddedUrlDatasetHit
+            ? { key: 'Dataset Match', val: 'Confirmed Phishing URL' }
+            : { key: 'Lure Category', val: 'Account takeover' },
           { key: 'Risk Score', val: `${riskScore} / 100 (High)` }
         ]
       };
@@ -745,21 +1211,26 @@
       };
     }
 
+    const isSafeEmailHit = emailHit && emailHit.verdict === 'safe';
     return {
       status: 'safe',
       title: 'Email Looks Safe',
-      subtitle: 'No common phishing or spoofing indicators detected.',
+      subtitle: isSafeEmailHit
+        ? 'Matched a verified benign entry in the PhishVet email dataset.'
+        : 'No common phishing or spoofing indicators detected.',
       target: snippet,
       timestamp,
       checks: [
         { label: 'No Spoofed Domain Patterns', tone: 'safe' },
         { label: 'No Suspicious Header Flags', tone: 'safe' },
-        { label: 'Looks Legitimate', tone: 'safe' }
+        { label: isSafeEmailHit ? 'Verified Benign Dataset Entry' : 'Looks Legitimate', tone: 'safe' }
       ],
       breakdown: [
         { key: 'Sender Auth', val: 'No spoof signals' },
         { key: 'Embedded Link', val: embeddedLinkMatch ? 'Safe' : 'None' },
-        { key: 'Lure Category', val: 'None detected' },
+        isSafeEmailHit
+          ? { key: 'Dataset Match', val: 'Verified Benign Email' }
+          : { key: 'Lure Category', val: 'None detected' },
         { key: 'Risk Score', val: `${riskScore} / 100 (Safe)` }
       ]
     };
@@ -862,7 +1333,7 @@
     }
   };
 
-  function runScan(immediate = false) {
+  async function runScan(immediate = false) {
     const modeCfg = SCAN_MODES[activeMode];
     if (!modeCfg) return;
 
@@ -877,7 +1348,7 @@
       return;
     }
 
-    if (immediate) {
+    if (immediate && datasetsReady) {
       setResultState(modeCfg.analyze(rawValue));
       return;
     }
@@ -894,13 +1365,22 @@
       timestamp: formatScanTime(new Date())
     });
 
-    window.setTimeout(() => {
-      setResultState(modeCfg.analyze(rawValue));
-      if (scanBtn && scanBtnText) {
-        scanBtn.disabled = false;
-        scanBtnText.textContent = 'Scan';
-      }
-    }, 240);
+    const delayMs = immediate ? 0 : 240;
+    const delayPromise = new Promise((resolve) => window.setTimeout(resolve, delayMs));
+    if (!datasetsReady) {
+      await Promise.all([datasetsPromise, delayPromise]);
+    } else {
+      await delayPromise;
+    }
+
+    const latestCfg = SCAN_MODES[activeMode] || modeCfg;
+    const latestValue = latestCfg.input?.value.trim() || rawValue;
+    setResultState(latestCfg.analyze(latestValue));
+
+    if (scanBtn && scanBtnText) {
+      scanBtn.disabled = false;
+      scanBtnText.textContent = 'Scan';
+    }
   }
 
   scannerForm?.addEventListener('submit', (event) => {
